@@ -1,0 +1,677 @@
+"""Zero-dependency Job Application Tracker server using Python stdlib + SQLite."""
+
+import csv
+import io
+import json
+import mimetypes
+import os
+import sqlite3
+from datetime import datetime, date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+DB_PATH = Path(os.environ.get("DB_PATH", str(BASE_DIR / "job_tracker.db")))
+HOST = os.environ.get("HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT", "8000"))
+
+VALID_STATUSES = [
+    "Saved",
+    "Applied",
+    "Screening",
+    "Interview",
+    "Offer",
+    "Rejected",
+    "Withdrawn",
+    "Ghosted",
+]
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db() -> None:
+    with get_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS applications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                company TEXT NOT NULL,
+                role TEXT NOT NULL,
+                url TEXT DEFAULT '',
+                location TEXT DEFAULT '',
+                work_mode TEXT DEFAULT 'Remote',
+                salary_range TEXT DEFAULT '',
+                base_salary INTEGER DEFAULT 0,
+                bonus INTEGER DEFAULT 0,
+                equity INTEGER DEFAULT 0,
+                pto_days INTEGER DEFAULT 0,
+                source TEXT DEFAULT 'LinkedIn',
+                priority TEXT DEFAULT 'Medium',
+                status TEXT DEFAULT 'Applied',
+                date_applied TEXT DEFAULT '',
+                next_followup TEXT DEFAULT '',
+                resume_version TEXT DEFAULT '',
+                cover_letter TEXT DEFAULT '',
+                skills TEXT DEFAULT '',
+                job_description TEXT DEFAULT '',
+                contact_name TEXT DEFAULT '',
+                contact_email TEXT DEFAULT '',
+                contact_linkedin TEXT DEFAULT '',
+                is_referral INTEGER DEFAULT 0,
+                notes TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS interview_rounds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                application_id INTEGER NOT NULL,
+                round_type TEXT NOT NULL,
+                round_date TEXT DEFAULT '',
+                interviewer TEXT DEFAULT '',
+                notes TEXT DEFAULT '',
+                FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS activity_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                application_id INTEGER NOT NULL,
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('weekly_goal', '10')"
+        )
+        count = conn.execute("SELECT COUNT(*) FROM applications").fetchone()[0]
+        if count == 0:
+            seed_sample_data(conn)
+
+
+def now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def seed_sample_data(conn: sqlite3.Connection) -> None:
+    today = date.today().isoformat()
+    samples = [
+        {
+            "company": "Stripe",
+            "role": "Backend Software Engineer",
+            "url": "https://stripe.com/jobs",
+            "location": "San Francisco, CA",
+            "work_mode": "Hybrid",
+            "salary_range": "$165k - $195k",
+            "base_salary": 180000,
+            "bonus": 15000,
+            "equity": 40000,
+            "pto_days": 20,
+            "source": "Company Site",
+            "priority": "High",
+            "status": "Interview",
+            "date_applied": today,
+            "next_followup": today,
+            "resume_version": "Resume_Backend_v3.pdf",
+            "cover_letter": "CL_Stripe_Backend.pdf",
+            "skills": "Python, Go, PostgreSQL, Distributed Systems",
+            "job_description": "Build reliable payment APIs and distributed ledger services.",
+            "contact_name": "Alex Rivera",
+            "contact_email": "alex.r@example.com",
+            "contact_linkedin": "https://linkedin.com/in/alexrivera",
+            "is_referral": 1,
+            "notes": "Focus on idempotency and API design.",
+            "rounds": [
+                ("Recruiter Screen", today, "Alex Rivera", "Discussed team fit & comp."),
+                ("Technical Phone", today, "Samira Patel", "API rate limiter coding exercise."),
+            ],
+        },
+        {
+            "company": "Linear",
+            "role": "Full Stack Engineer",
+            "url": "https://linear.app/careers",
+            "location": "Remote",
+            "work_mode": "Remote",
+            "salary_range": "$160k - $185k",
+            "base_salary": 175000,
+            "bonus": 0,
+            "equity": 35000,
+            "pto_days": 25,
+            "source": "Referral",
+            "priority": "High",
+            "status": "Offer",
+            "date_applied": today,
+            "next_followup": "",
+            "resume_version": "Resume_FullStack_v2.pdf",
+            "cover_letter": "",
+            "skills": "TypeScript, React, GraphQL, Node.js",
+            "job_description": "Craft fast, keyboard-first project management workflows.",
+            "contact_name": "Jordan Kim",
+            "contact_email": "jordan@example.com",
+            "contact_linkedin": "",
+            "is_referral": 1,
+            "notes": "Offer received! Review equity vesting schedule.",
+            "rounds": [
+                ("Initial Chat", today, "Jordan Kim", "Strong culture alignment."),
+                ("Take-Home & Review", today, "Engineering Team", "Built local-first sync demo."),
+            ],
+        },
+        {
+            "company": "Vercel",
+            "role": "Frontend Infrastructure Engineer",
+            "url": "https://vercel.com/careers",
+            "location": "Remote",
+            "work_mode": "Remote",
+            "salary_range": "$155k - $180k",
+            "base_salary": 0,
+            "bonus": 0,
+            "equity": 0,
+            "pto_days": 20,
+            "source": "LinkedIn",
+            "priority": "Medium",
+            "status": "Applied",
+            "date_applied": today,
+            "next_followup": today,
+            "resume_version": "Resume_Frontend_v4.pdf",
+            "cover_letter": "",
+            "skills": "Next.js, TypeScript, Edge, Rust",
+            "job_description": "Improve build pipelines and developer experience.",
+            "contact_name": "",
+            "contact_email": "",
+            "contact_linkedin": "",
+            "is_referral": 0,
+            "notes": "Submitted via LinkedIn Easy Apply + company portal.",
+            "rounds": [],
+        },
+        {
+            "company": "Datadog",
+            "role": "Site Reliability Engineer",
+            "url": "https://careers.datadoghq.com",
+            "location": "New York, NY",
+            "work_mode": "On-site",
+            "salary_range": "$150k - $175k",
+            "base_salary": 0,
+            "bonus": 0,
+            "equity": 0,
+            "pto_days": 18,
+            "source": "Indeed",
+            "priority": "Low",
+            "status": "Saved",
+            "date_applied": "",
+            "next_followup": "",
+            "resume_version": "",
+            "cover_letter": "",
+            "skills": "Kubernetes, AWS, Terraform, Python",
+            "job_description": "Manage multi-region observability clusters.",
+            "contact_name": "",
+            "contact_email": "",
+            "contact_linkedin": "",
+            "is_referral": 0,
+            "notes": "Tailor resume to highlight Kubernetes experience before applying.",
+            "rounds": [],
+        },
+    ]
+
+    ts = now_iso()
+    for item in samples:
+        rounds = item.pop("rounds", [])
+        cols = list(item.keys()) + ["created_at", "updated_at"]
+        vals = list(item.values()) + [ts, ts]
+        placeholders = ",".join(["?"] * len(cols))
+        cur = conn.execute(
+            f"INSERT INTO applications ({','.join(cols)}) VALUES ({placeholders})", vals
+        )
+        app_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO activity_logs (application_id, message, created_at) VALUES (?, ?, ?)",
+            (app_id, f"Created application ({item['status']})", ts),
+        )
+        for r_type, r_date, r_interviewer, r_notes in rounds:
+            conn.execute(
+                """INSERT INTO interview_rounds
+                   (application_id, round_type, round_date, interviewer, notes)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (app_id, r_type, r_date, r_interviewer, r_notes),
+            )
+
+
+def fetch_all_applications(conn: sqlite3.Connection) -> list[dict]:
+    apps = [
+        dict(row)
+        for row in conn.execute(
+            "SELECT * FROM applications ORDER BY updated_at DESC, id DESC"
+        ).fetchall()
+    ]
+    rounds_map: dict[int, list[dict]] = {}
+    for row in conn.execute(
+        "SELECT * FROM interview_rounds ORDER BY round_date ASC, id ASC"
+    ).fetchall():
+        rounds_map.setdefault(row["application_id"], []).append(dict(row))
+
+    logs_map: dict[int, list[dict]] = {}
+    for row in conn.execute(
+        "SELECT * FROM activity_logs ORDER BY id DESC"
+    ).fetchall():
+        logs_map.setdefault(row["application_id"], []).append(dict(row))
+
+    for app in apps:
+        app["rounds"] = rounds_map.get(app["id"], [])
+        app["logs"] = logs_map.get(app["id"], [])
+    return apps
+
+
+def fetch_single_application(conn: sqlite3.Connection, app_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM applications WHERE id = ?", (app_id,)).fetchone()
+    if not row:
+        return None
+    app = dict(row)
+    app["rounds"] = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM interview_rounds WHERE application_id = ? ORDER BY round_date ASC, id ASC",
+            (app_id,),
+        ).fetchall()
+    ]
+    app["logs"] = [
+        dict(l)
+        for l in conn.execute(
+            "SELECT * FROM activity_logs WHERE application_id = ? ORDER BY id DESC",
+            (app_id,),
+        ).fetchall()
+    ]
+    return app
+
+
+APP_FIELDS = [
+    "company",
+    "role",
+    "url",
+    "location",
+    "work_mode",
+    "salary_range",
+    "base_salary",
+    "bonus",
+    "equity",
+    "pto_days",
+    "source",
+    "priority",
+    "status",
+    "date_applied",
+    "next_followup",
+    "resume_version",
+    "cover_letter",
+    "skills",
+    "job_description",
+    "contact_name",
+    "contact_email",
+    "contact_linkedin",
+    "is_referral",
+    "notes",
+]
+
+
+class JobTrackerHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:
+        # Keep console clean; only log errors if needed
+        pass
+
+    def _send_json(self, data, status: int = 200) -> None:
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def _serve_static(self, rel_path: str) -> None:
+        if rel_path == "/" or rel_path == "":
+            rel_path = "/index.html"
+        safe_path = (STATIC_DIR / rel_path.lstrip("/")).resolve()
+        if not str(safe_path).startswith(str(STATIC_DIR.resolve())) or not safe_path.is_file():
+            self.send_error(404, "Not Found")
+            return
+        mime, _ = mimetypes.guess_type(str(safe_path))
+        data = safe_path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/applications":
+            with get_conn() as conn:
+                self._send_json(fetch_all_applications(conn))
+            return
+
+        if path == "/api/settings":
+            with get_conn() as conn:
+                rows = conn.execute("SELECT key, value FROM settings").fetchall()
+                self._send_json({r["key"]: r["value"] for r in rows})
+            return
+
+        if path == "/api/export/csv":
+            with get_conn() as conn:
+                apps = fetch_all_applications(conn)
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            headers = ["id"] + APP_FIELDS + ["created_at", "updated_at"]
+            writer.writerow(headers)
+            for app in apps:
+                writer.writerow([app.get(h, "") for h in headers])
+            data = buf.getvalue().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="job_applications.csv"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path == "/api/export/json":
+            with get_conn() as conn:
+                apps = fetch_all_applications(conn)
+            data = json.dumps({"applications": apps}, indent=2).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="job_applications_backup.json"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        self._serve_static(path)
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        try:
+            payload = self._read_json()
+        except json.JSONDecodeError:
+            self._send_json({"error": "Invalid JSON"}, 400)
+            return
+
+        if path == "/api/applications":
+            company = str(payload.get("company", "")).strip()
+            role = str(payload.get("role", "")).strip()
+            if not company or not role:
+                self._send_json({"error": "Company and Role are required"}, 400)
+                return
+
+            ts = now_iso()
+            data = {f: payload.get(f, "") for f in APP_FIELDS}
+            for int_field in ("base_salary", "bonus", "equity", "pto_days", "is_referral"):
+                try:
+                    data[int_field] = int(data[int_field] or 0)
+                except (ValueError, TypeError):
+                    data[int_field] = 0
+            if data["status"] not in VALID_STATUSES:
+                data["status"] = "Applied"
+
+            cols = list(data.keys()) + ["created_at", "updated_at"]
+            vals = list(data.values()) + [ts, ts]
+            placeholders = ",".join(["?"] * len(cols))
+            with get_conn() as conn:
+                cur = conn.execute(
+                    f"INSERT INTO applications ({','.join(cols)}) VALUES ({placeholders})",
+                    vals,
+                )
+                app_id = cur.lastrowid
+                conn.execute(
+                    "INSERT INTO activity_logs (application_id, message, created_at) VALUES (?, ?, ?)",
+                    (app_id, f"Application added with status '{data['status']}'", ts),
+                )
+                created = fetch_single_application(conn, app_id)
+            self._send_json(created, 201)
+            return
+
+        if path.startswith("/api/applications/") and path.endswith("/rounds"):
+            try:
+                app_id = int(path.split("/")[3])
+            except (IndexError, ValueError):
+                self._send_json({"error": "Invalid application ID"}, 400)
+                return
+            round_type = str(payload.get("round_type", "")).strip()
+            if not round_type:
+                self._send_json({"error": "round_type is required"}, 400)
+                return
+            ts = now_iso()
+            with get_conn() as conn:
+                conn.execute(
+                    """INSERT INTO interview_rounds
+                       (application_id, round_type, round_date, interviewer, notes)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        app_id,
+                        round_type,
+                        payload.get("round_date", ""),
+                        payload.get("interviewer", ""),
+                        payload.get("notes", ""),
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO activity_logs (application_id, message, created_at) VALUES (?, ?, ?)",
+                    (app_id, f"Added interview round: {round_type}", ts),
+                )
+                conn.execute(
+                    "UPDATE applications SET updated_at = ? WHERE id = ?", (ts, app_id)
+                )
+                updated = fetch_single_application(conn, app_id)
+            self._send_json(updated, 201)
+            return
+
+        if path.startswith("/api/applications/") and path.endswith("/notes"):
+            try:
+                app_id = int(path.split("/")[3])
+            except (IndexError, ValueError):
+                self._send_json({"error": "Invalid application ID"}, 400)
+                return
+            msg = str(payload.get("message", "")).strip()
+            if not msg:
+                self._send_json({"error": "Message is required"}, 400)
+                return
+            ts = now_iso()
+            with get_conn() as conn:
+                conn.execute(
+                    "INSERT INTO activity_logs (application_id, message, created_at) VALUES (?, ?, ?)",
+                    (app_id, msg, ts),
+                )
+                conn.execute(
+                    "UPDATE applications SET updated_at = ? WHERE id = ?", (ts, app_id)
+                )
+                updated = fetch_single_application(conn, app_id)
+            self._send_json(updated, 201)
+            return
+
+        if path == "/api/import/json":
+            items = payload.get("applications", [])
+            if not isinstance(items, list):
+                self._send_json({"error": "Invalid backup format"}, 400)
+                return
+            ts = now_iso()
+            imported = 0
+            with get_conn() as conn:
+                for item in items:
+                    company = str(item.get("company", "")).strip()
+                    role = str(item.get("role", "")).strip()
+                    if not company or not role:
+                        continue
+                    data = {f: item.get(f, "") for f in APP_FIELDS}
+                    for int_field in ("base_salary", "bonus", "equity", "pto_days", "is_referral"):
+                        try:
+                            data[int_field] = int(data[int_field] or 0)
+                        except (ValueError, TypeError):
+                            data[int_field] = 0
+                    cols = list(data.keys()) + ["created_at", "updated_at"]
+                    vals = list(data.values()) + [
+                        item.get("created_at") or ts,
+                        item.get("updated_at") or ts,
+                    ]
+                    placeholders = ",".join(["?"] * len(cols))
+                    cur = conn.execute(
+                        f"INSERT INTO applications ({','.join(cols)}) VALUES ({placeholders})",
+                        vals,
+                    )
+                    app_id = cur.lastrowid
+                    for r in item.get("rounds", []):
+                        conn.execute(
+                            """INSERT INTO interview_rounds
+                               (application_id, round_type, round_date, interviewer, notes)
+                               VALUES (?, ?, ?, ?, ?)""",
+                            (
+                                app_id,
+                                r.get("round_type", "Interview"),
+                                r.get("round_date", ""),
+                                r.get("interviewer", ""),
+                                r.get("notes", ""),
+                            ),
+                        )
+                    conn.execute(
+                        "INSERT INTO activity_logs (application_id, message, created_at) VALUES (?, ?, ?)",
+                        (app_id, "Imported from JSON backup", ts),
+                    )
+                    imported += 1
+            self._send_json({"imported": imported})
+            return
+
+        self._send_json({"error": "Not Found"}, 404)
+
+    def do_PUT(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        try:
+            payload = self._read_json()
+        except json.JSONDecodeError:
+            self._send_json({"error": "Invalid JSON"}, 400)
+            return
+
+        if path == "/api/settings":
+            with get_conn() as conn:
+                for k, v in payload.items():
+                    conn.execute(
+                        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                        (str(k), str(v)),
+                    )
+                rows = conn.execute("SELECT key, value FROM settings").fetchall()
+                self._send_json({r["key"]: r["value"] for r in rows})
+            return
+
+        if path.startswith("/api/applications/"):
+            try:
+                app_id = int(path.split("/")[3])
+            except (IndexError, ValueError):
+                self._send_json({"error": "Invalid application ID"}, 400)
+                return
+
+            with get_conn() as conn:
+                existing = conn.execute(
+                    "SELECT * FROM applications WHERE id = ?", (app_id,)
+                ).fetchone()
+                if not existing:
+                    self._send_json({"error": "Not Found"}, 404)
+                    return
+
+                updates = {}
+                for f in APP_FIELDS:
+                    if f in payload:
+                        val = payload[f]
+                        if f in ("base_salary", "bonus", "equity", "pto_days", "is_referral"):
+                            try:
+                                val = int(val or 0)
+                            except (ValueError, TypeError):
+                                val = 0
+                        updates[f] = val
+
+                if not updates:
+                    self._send_json(fetch_single_application(conn, app_id))
+                    return
+
+                ts = now_iso()
+                updates["updated_at"] = ts
+                set_clause = ", ".join([f"{k} = ?" for k in updates.keys()])
+                conn.execute(
+                    f"UPDATE applications SET {set_clause} WHERE id = ?",
+                    list(updates.values()) + [app_id],
+                )
+
+                if "status" in updates and updates["status"] != existing["status"]:
+                    conn.execute(
+                        "INSERT INTO activity_logs (application_id, message, created_at) VALUES (?, ?, ?)",
+                        (
+                            app_id,
+                            f"Status changed: {existing['status']} → {updates['status']}",
+                            ts,
+                        ),
+                    )
+                updated = fetch_single_application(conn, app_id)
+            self._send_json(updated)
+            return
+
+        self._send_json({"error": "Not Found"}, 404)
+
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path.startswith("/api/applications/"):
+            try:
+                app_id = int(path.split("/")[3])
+            except (IndexError, ValueError):
+                self._send_json({"error": "Invalid application ID"}, 400)
+                return
+            with get_conn() as conn:
+                conn.execute("DELETE FROM applications WHERE id = ?", (app_id,))
+            self._send_json({"deleted": app_id})
+            return
+
+        if path.startswith("/api/rounds/"):
+            try:
+                round_id = int(path.split("/")[3])
+            except (IndexError, ValueError):
+                self._send_json({"error": "Invalid round ID"}, 400)
+                return
+            with get_conn() as conn:
+                conn.execute("DELETE FROM interview_rounds WHERE id = ?", (round_id,))
+            self._send_json({"deleted": round_id})
+            return
+
+        self._send_json({"error": "Not Found"}, 404)
+
+
+def run() -> None:
+    init_db()
+    server = ThreadingHTTPServer((HOST, PORT), JobTrackerHandler)
+    print(f"Job Tracker running at http://{HOST}:{PORT}")
+    print(f"SQLite database: {DB_PATH}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down...")
+        server.server_close()
+
+
+if __name__ == "__main__":
+    run()

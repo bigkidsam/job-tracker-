@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Job Application Tracker</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Navigation -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">JT</div>
+        <div>
+          <h1>Job Tracker</h1>
+          <span class="subtitle">Personal Pipeline &amp; Career CRM</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-export-csv" class="btn btn-ghost" title="Export CSV">Export CSV</button>
+        <button id="btn-export-json" class="btn btn-ghost" title="Backup JSON">Backup JSON</button>
+        <label class="btn btn-ghost" title="Restore JSON">
+          Import JSON
+          <input type="file" id="input-import-json" accept=".json" hidden />
+        </label>
+        <button id="btn-theme" class="btn btn-ghost" title="Toggle Dark/Light Mode">Theme</button>
+        <button id="btn-new-app" class="btn btn-primary">+ New Application <kbd>N</kbd></button>
+      </div>
+    </header>
+
+    <!-- KPI Cards & Weekly Goal -->
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <span class="kpi-label">Total Tracked</span>
+        <strong class="kpi-value" id="kpi-total">0</strong>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Active Pipeline</span>
+        <strong class="kpi-value" id="kpi-active">0</strong>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Interviews</span>
+        <strong class="kpi-value" id="kpi-interviews">0</strong>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Offers</span>
+        <strong class="kpi-value accent-green" id="kpi-offers">0</strong>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Response Rate</span>
+        <strong class="kpi-value" id="kpi-rate">0%</strong>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Follow-ups Due</span>
+        <strong class="kpi-value accent-amber" id="kpi-followups">0</strong>
+      </div>
+      <div class="kpi-card goal-card">
+        <div class="goal-header">
+          <span class="kpi-label">Weekly Goal</span>
+          <button id="btn-edit-goal" class="link-btn">Edit</button>
+        </div>
+        <div class="goal-numbers">
+          <strong id="goal-progress-text">0 / 10</strong>
+          <span id="goal-pct">0%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="goal-progress-bar"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- View Tabs & Filters -->
+    <section class="toolbar">
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-view="table">Table</button>
+        <button class="tab" data-view="kanban">Kanban Board</button>
+        <button class="tab" data-view="analytics">Analytics</button>
+        <button class="tab" data-view="templates">Templates &amp; Offers</button>
+      </nav>
+
+      <div class="filters" id="filter-bar">
+        <div class="search-box">
+          <input type="text" id="search-input" placeholder="Search company, role, skills... (/)" />
+        </div>
+        <select id="filter-status">
+          <option value="">All Statuses</option>
+          <option value="Saved">Saved</option>
+          <option value="Applied">Applied</option>
+          <option value="Screening">Screening</option>
+          <option value="Interview">Interview</option>
+          <option value="Offer">Offer</option>
+          <option value="Rejected">Rejected</option>
+          <option value="Withdrawn">Withdrawn</option>
+          <option value="Ghosted">Ghosted</option>
+        </select>
+        <select id="filter-mode">
+          <option value="">All Work Modes</option>
+          <option value="Remote">Remote</option>
+          <option value="Hybrid">Hybrid</option>
+          <option value="On-site">On-site</option>
+        </select>
+        <select id="filter-priority">
+          <option value="">All Priorities</option>
+          <option value="High">High</option>
+          <option value="Medium">Medium</option>
+          <option value="Low">Low</option>
+        </select>
+        <select id="sort-by">
+          <option value="updated">Sort: Recently Updated</option>
+          <option value="applied">Sort: Date Applied</option>
+          <option value="followup">Sort: Next Follow-up</option>
+          <option value="priority">Sort: Priority</option>
+          <option value="company">Sort: Company A-Z</option>
+        </select>
+      </div>
+    </section>
+
+    <!-- Main Views -->
+    <main class="main-content">
+      <!-- Table View -->
+      <section id="view-table" class="view active">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Company &amp; Role</th>
+                <th>Status</th>
+                <th>Priority</th>
+                <th>Work Mode</th>
+                <th>Salary</th>
+                <th>Applied</th>
+                <th>Follow-up</th>
+                <th>Resume</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="table-body"></tbody>
+          </table>
+          <div id="table-empty" class="empty-state hidden">
+            No applications match your filters. Click <strong>+ New Application</strong> to add one.
+          </div>
+        </div>
+      </section>
+
+      <!-- Kanban View -->
+      <section id="view-kanban" class="view">
+        <div class="kanban-board" id="kanban-board"></div>
+      </section>
+
+      <!-- Analytics View -->
+      <section id="view-analytics" class="view">
+        <div class="analytics-grid">
+          <div class="panel">
+            <h3>Conversion Funnel</h3>
+            <div id="analytics-funnel" class="chart-list"></div>
+          </div>
+          <div class="panel">
+            <h3>Applications by Source</h3>
+            <div id="analytics-sources" class="chart-list"></div>
+          </div>
+          <div class="panel">
+            <h3>Work Mode Breakdown</h3>
+            <div id="analytics-modes" class="chart-list"></div>
+          </div>
+          <div class="panel">
+            <h3>Top Requested Skills</h3>
+            <div id="analytics-skills" class="tag-cloud"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Templates & Offers View -->
+      <section id="view-templates" class="view">
+        <div class="split-grid">
+          <div class="panel">
+            <h3>Offer Comparison</h3>
+            <p class="muted">Automatically compares all applications in the <strong>Offer</strong> stage.</p>
+            <div id="offer-comparison" class="table-wrap"></div>
+          </div>
+          <div class="panel">
+            <h3>Outreach &amp; Follow-up Templates</h3>
+            <div id="templates-list" class="templates-list"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Application Detail / Edit Modal -->
+  <div id="app-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="modal-title">New Application</h2>
+        <button id="btn-close-modal" class="btn btn-ghost">Esc</button>
+      </div>
+
+      <div id="duplicate-warning" class="alert-warning hidden">
+        An application for this company and role already exists!
+      </div>
+
+      <form id="app-form" class="modal-body">
+        <input type="hidden" id="field-id" />
+
+        <div class="form-grid">
+          <label>
+            Company *
+            <input type="text" id="field-company" required placeholder="e.g. Stripe" />
+          </label>
+          <label>
+            Role / Title *
+            <input type="text" id="field-role" required placeholder="e.g. Backend Engineer" />
+          </label>
+          <label>
+            Status
+            <select id="field-status">
+              <option value="Saved">Saved</option>
+              <option value="Applied">Applied</option>
+              <option value="Screening">Screening</option>
+              <option value="Interview">Interview</option>
+              <option value="Offer">Offer</option>
+              <option value="Rejected">Rejected</option>
+              <option value="Withdrawn">Withdrawn</option>
+              <option value="Ghosted">Ghosted</option>
+            </select>
+          </label>
+          <label>
+            Priority
+            <select id="field-priority">
+              <option value="High">High</option>
+              <option value="Medium">Medium</option>
+              <option value="Low">Low</option>
+            </select>
+          </label>
+          <label>
+            Job URL
+            <input type="url" id="field-url" placeholder="https://..." />
+          </label>
+          <label>
+            Location
+            <input type="text" id="field-location" placeholder="e.g. Remote / NYC" />
+          </label>
+          <label>
+            Work Mode
+            <select id="field-work-mode">
+              <option value="Remote">Remote</option>
+              <option value="Hybrid">Hybrid</option>
+              <option value="On-site">On-site</option>
+            </select>
+          </label>
+          <label>
+            Source
+            <select id="field-source">
+              <option value="LinkedIn">LinkedIn</option>
+              <option value="Indeed">Indeed</option>
+              <option value="Company Site">Company Site</option>
+              <option value="Referral">Referral</option>
+              <option value="Recruiter">Recruiter</option>
+              <option value="Other">Other</option>
+            </select>
+          </label>
+          <label>
+            Salary Range
+            <input type="text" id="field-salary-range" placeholder="e.g. $150k - $180k" />
+          </label>
+          <label>
+            Date Applied
+            <input type="date" id="field-date-applied" />
+          </label>
+          <label>
+            Next Follow-up
+            <input type="date" id="field-next-followup" />
+          </label>
+          <label>
+            Resume Version
+            <input type="text" id="field-resume-version" placeholder="e.g. Resume_v3.pdf" />
+          </label>
+          <label>
+            Cover Letter
+            <input type="text" id="field-cover-letter" placeholder="e.g. CL_Stripe.pdf" />
+          </label>
+          <label>
+            Skills (comma-separated)
+            <input type="text" id="field-skills" placeholder="Python, React, SQL" />
+          </label>
+        </div>
+
+        <details class="section-box">
+          <summary>Offer Details (Base, Bonus, Equity, PTO)</summary>
+          <div class="form-grid" style="margin-top: 12px;">
+            <label>
+              Base Salary ($)
+              <input type="number" id="field-base-salary" min="0" placeholder="0" />
+            </label>
+            <label>
+              Annual Bonus ($)
+              <input type="number" id="field-bonus" min="0" placeholder="0" />
+            </label>
+            <label>
+              Annual Equity ($)
+              <input type="number" id="field-equity" min="0" placeholder="0" />
+            </label>
+            <label>
+              PTO Days
+              <input type="number" id="field-pto-days" min="0" placeholder="20" />
+            </label>
+          </div>
+        </details>
+
+        <details class="section-box">
+          <summary>Recruiter / Contact &amp; Referral</summary>
+          <div class="form-grid" style="margin-top: 12px;">
+            <label>
+              Contact Name
+              <input type="text" id="field-contact-name" placeholder="Name" />
+            </label>
+            <label>
+              Contact Email
+              <input type="email" id="field-contact-email" placeholder="email@company.com" />
+            </label>
+            <label>
+              Contact LinkedIn
+              <input type="url" id="field-contact-linkedin" placeholder="https://linkedin.com/in/..." />
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="field-is-referral" />
+              Referred by someone
+            </label>
+          </div>
+        </details>
+
+        <label class="full-width">
+          Job Description Snapshot
+          <textarea id="field-job-description" rows="3" placeholder="Paste key requirements or job description here before the posting is taken down..."></textarea>
+        </label>
+
+        <label class="full-width">
+          Notes
+          <textarea id="field-notes" rows="2" placeholder="General notes, prep ideas..."></textarea>
+        </label>
+
+        <!-- Sub-sections only visible when editing an existing application -->
+        <div id="edit-extras" class="hidden">
+          <div class="section-box">
+            <h4>Interview Rounds</h4>
+            <div id="rounds-list" class="rounds-list"></div>
+            <div class="inline-add">
+              <input type="text" id="new-round-type" placeholder="Round (e.g. Technical)" />
+              <input type="date" id="new-round-date" />
+              <input type="text" id="new-round-interviewer" placeholder="Interviewer" />
+              <input type="text" id="new-round-notes" placeholder="Notes" />
+              <button type="button" id="btn-add-round" class="btn btn-secondary">Add Round</button>
+            </div>
+          </div>
+
+          <div class="section-box">
+            <h4>Activity Log</h4>
+            <div class="inline-add">
+              <input type="text" id="new-log-msg" placeholder="Log a note or update..." />
+              <button type="button" id="btn-add-log" class="btn btn-secondary">Add Note</button>
+            </div>
+            <ul id="logs-list" class="logs-list"></ul>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" id="btn-delete-app" class="btn btn-danger hidden">Delete</button>
+          <div class="spacer"></div>
+          <button type="button" id="btn-cancel-modal" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Application</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
