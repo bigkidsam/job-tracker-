@@ -1,11 +1,14 @@
-"""Zero-dependency Job Application Tracker server using Python stdlib + SQLite."""
+"""Job Application Tracker server using Python stdlib + SQLite (local) or PostgreSQL (Render/Neon)."""
 
 import csv
+import hashlib
+import hmac
 import io
 import json
 import mimetypes
 import os
 import sqlite3
+import time
 from datetime import datetime, date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,8 +17,15 @@ from urllib.parse import urlparse
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 DB_PATH = Path(os.environ.get("DB_PATH", str(BASE_DIR / "job_tracker.db")))
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "").strip()
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8000"))
+
+USE_PG = bool(DATABASE_URL)
+if USE_PG:
+    import psycopg
+    from psycopg.rows import dict_row
 
 VALID_STATUSES = [
     "Saved",
@@ -29,84 +39,152 @@ VALID_STATUSES = [
 ]
 
 
-def get_conn() -> sqlite3.Connection:
+def get_conn():
+    if USE_PG:
+        return psycopg.connect(DATABASE_URL, row_factory=dict_row)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
+def q(sql: str) -> str:
+    """Convert SQLite '?' placeholders to PostgreSQL '%s' when using Postgres."""
+    return sql.replace("?", "%s") if USE_PG else sql
+
+
+def exec_insert(conn, sql: str, params=()) -> int:
+    """Execute an INSERT and return the new row id for both SQLite and Postgres."""
+    if USE_PG:
+        with conn.cursor() as cur:
+            cur.execute(q(sql) + " RETURNING id", params)
+            row = cur.fetchone()
+            return row["id"]
+    cur = conn.execute(sql, params)
+    return cur.lastrowid
+
+
+def query_all(conn, sql: str, params=()) -> list[dict]:
+    if USE_PG:
+        with conn.cursor() as cur:
+            cur.execute(q(sql), params)
+            return [dict(r) for r in cur.fetchall()]
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def query_one(conn, sql: str, params=()) -> dict | None:
+    if USE_PG:
+        with conn.cursor() as cur:
+            cur.execute(q(sql), params)
+            row = cur.fetchone()
+            return dict(row) if row else None
+    row = conn.execute(sql, params).fetchone()
+    return dict(row) if row else None
+
+
+def exec_sql(conn, sql: str, params=()) -> None:
+    if USE_PG:
+        with conn.cursor() as cur:
+            cur.execute(q(sql), params)
+    else:
+        conn.execute(sql, params)
+
+
 def init_db() -> None:
+    id_col = "SERIAL PRIMARY KEY" if USE_PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    statements = [
+        f"""
+        CREATE TABLE IF NOT EXISTS applications (
+            id {id_col},
+            company TEXT NOT NULL,
+            role TEXT NOT NULL,
+            url TEXT DEFAULT '',
+            location TEXT DEFAULT '',
+            work_mode TEXT DEFAULT 'Remote',
+            salary_range TEXT DEFAULT '',
+            base_salary INTEGER DEFAULT 0,
+            bonus INTEGER DEFAULT 0,
+            equity INTEGER DEFAULT 0,
+            pto_days INTEGER DEFAULT 0,
+            source TEXT DEFAULT 'LinkedIn',
+            priority TEXT DEFAULT 'Medium',
+            status TEXT DEFAULT 'Applied',
+            date_applied TEXT DEFAULT '',
+            next_followup TEXT DEFAULT '',
+            resume_version TEXT DEFAULT '',
+            cover_letter TEXT DEFAULT '',
+            skills TEXT DEFAULT '',
+            job_description TEXT DEFAULT '',
+            contact_name TEXT DEFAULT '',
+            contact_email TEXT DEFAULT '',
+            contact_linkedin TEXT DEFAULT '',
+            is_referral INTEGER DEFAULT 0,
+            notes TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS interview_rounds (
+            id {id_col},
+            application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+            round_type TEXT NOT NULL,
+            round_date TEXT DEFAULT '',
+            interviewer TEXT DEFAULT '',
+            notes TEXT DEFAULT ''
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS activity_logs (
+            id {id_col},
+            application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+            message TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """,
+    ]
+
     with get_conn() as conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS applications (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                company TEXT NOT NULL,
-                role TEXT NOT NULL,
-                url TEXT DEFAULT '',
-                location TEXT DEFAULT '',
-                work_mode TEXT DEFAULT 'Remote',
-                salary_range TEXT DEFAULT '',
-                base_salary INTEGER DEFAULT 0,
-                bonus INTEGER DEFAULT 0,
-                equity INTEGER DEFAULT 0,
-                pto_days INTEGER DEFAULT 0,
-                source TEXT DEFAULT 'LinkedIn',
-                priority TEXT DEFAULT 'Medium',
-                status TEXT DEFAULT 'Applied',
-                date_applied TEXT DEFAULT '',
-                next_followup TEXT DEFAULT '',
-                resume_version TEXT DEFAULT '',
-                cover_letter TEXT DEFAULT '',
-                skills TEXT DEFAULT '',
-                job_description TEXT DEFAULT '',
-                contact_name TEXT DEFAULT '',
-                contact_email TEXT DEFAULT '',
-                contact_linkedin TEXT DEFAULT '',
-                is_referral INTEGER DEFAULT 0,
-                notes TEXT DEFAULT '',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS interview_rounds (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                application_id INTEGER NOT NULL,
-                round_type TEXT NOT NULL,
-                round_date TEXT DEFAULT '',
-                interviewer TEXT DEFAULT '',
-                notes TEXT DEFAULT '',
-                FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS activity_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                application_id INTEGER NOT NULL,
-                message TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            """
+        for stmt in statements:
+            exec_sql(conn, stmt)
+        exec_sql(
+            conn,
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING",
+            ("weekly_goal", "10"),
         )
-        conn.execute(
-            "INSERT OR IGNORE INTO settings (key, value) VALUES ('weekly_goal', '10')"
-        )
-        count = conn.execute("SELECT COUNT(*) FROM applications").fetchone()[0]
-        if count == 0:
+        row = query_one(conn, "SELECT COUNT(*) AS cnt FROM applications")
+        if row and row["cnt"] == 0:
             seed_sample_data(conn)
+        conn.commit()
 
 
 def now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
-def seed_sample_data(conn: sqlite3.Connection) -> None:
+def make_token() -> str:
+    ts = str(int(time.time()))
+    sig = hmac.new(ADMIN_PASSWORD.encode(), ts.encode(), hashlib.sha256).hexdigest()
+    return f"{ts}.{sig}"
+
+
+def verify_token(token: str) -> bool:
+    if not ADMIN_PASSWORD:
+        return True
+    if not token or "." not in token:
+        return False
+    ts, sig = token.split(".", 1)
+    expected = hmac.new(ADMIN_PASSWORD.encode(), ts.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def seed_sample_data(conn) -> None:
     today = date.today().isoformat()
     samples = [
         {
@@ -231,16 +309,19 @@ def seed_sample_data(conn: sqlite3.Connection) -> None:
         cols = list(item.keys()) + ["created_at", "updated_at"]
         vals = list(item.values()) + [ts, ts]
         placeholders = ",".join(["?"] * len(cols))
-        cur = conn.execute(
-            f"INSERT INTO applications ({','.join(cols)}) VALUES ({placeholders})", vals
+        app_id = exec_insert(
+            conn,
+            f"INSERT INTO applications ({','.join(cols)}) VALUES ({placeholders})",
+            vals,
         )
-        app_id = cur.lastrowid
-        conn.execute(
+        exec_sql(
+            conn,
             "INSERT INTO activity_logs (application_id, message, created_at) VALUES (?, ?, ?)",
             (app_id, f"Created application ({item['status']})", ts),
         )
         for r_type, r_date, r_interviewer, r_notes in rounds:
-            conn.execute(
+            exec_sql(
+                conn,
                 """INSERT INTO interview_rounds
                    (application_id, round_type, round_date, interviewer, notes)
                    VALUES (?, ?, ?, ?, ?)""",
@@ -248,24 +329,19 @@ def seed_sample_data(conn: sqlite3.Connection) -> None:
             )
 
 
-def fetch_all_applications(conn: sqlite3.Connection) -> list[dict]:
-    apps = [
-        dict(row)
-        for row in conn.execute(
-            "SELECT * FROM applications ORDER BY updated_at DESC, id DESC"
-        ).fetchall()
-    ]
+def fetch_all_applications(conn) -> list[dict]:
+    apps = query_all(
+        conn, "SELECT * FROM applications ORDER BY updated_at DESC, id DESC"
+    )
     rounds_map: dict[int, list[dict]] = {}
-    for row in conn.execute(
-        "SELECT * FROM interview_rounds ORDER BY round_date ASC, id ASC"
-    ).fetchall():
-        rounds_map.setdefault(row["application_id"], []).append(dict(row))
+    for row in query_all(
+        conn, "SELECT * FROM interview_rounds ORDER BY round_date ASC, id ASC"
+    ):
+        rounds_map.setdefault(row["application_id"], []).append(row)
 
     logs_map: dict[int, list[dict]] = {}
-    for row in conn.execute(
-        "SELECT * FROM activity_logs ORDER BY id DESC"
-    ).fetchall():
-        logs_map.setdefault(row["application_id"], []).append(dict(row))
+    for row in query_all(conn, "SELECT * FROM activity_logs ORDER BY id DESC"):
+        logs_map.setdefault(row["application_id"], []).append(row)
 
     for app in apps:
         app["rounds"] = rounds_map.get(app["id"], [])
@@ -273,25 +349,20 @@ def fetch_all_applications(conn: sqlite3.Connection) -> list[dict]:
     return apps
 
 
-def fetch_single_application(conn: sqlite3.Connection, app_id: int) -> dict | None:
-    row = conn.execute("SELECT * FROM applications WHERE id = ?", (app_id,)).fetchone()
-    if not row:
+def fetch_single_application(conn, app_id: int) -> dict | None:
+    app = query_one(conn, "SELECT * FROM applications WHERE id = ?", (app_id,))
+    if not app:
         return None
-    app = dict(row)
-    app["rounds"] = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM interview_rounds WHERE application_id = ? ORDER BY round_date ASC, id ASC",
-            (app_id,),
-        ).fetchall()
-    ]
-    app["logs"] = [
-        dict(l)
-        for l in conn.execute(
-            "SELECT * FROM activity_logs WHERE application_id = ? ORDER BY id DESC",
-            (app_id,),
-        ).fetchall()
-    ]
+    app["rounds"] = query_all(
+        conn,
+        "SELECT * FROM interview_rounds WHERE application_id = ? ORDER BY round_date ASC, id ASC",
+        (app_id,),
+    )
+    app["logs"] = query_all(
+        conn,
+        "SELECT * FROM activity_logs WHERE application_id = ? ORDER BY id DESC",
+        (app_id,),
+    )
     return app
 
 
@@ -325,8 +396,19 @@ APP_FIELDS = [
 
 class JobTrackerHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
-        # Keep console clean; only log errors if needed
         pass
+
+    def _is_authorized(self) -> bool:
+        if not ADMIN_PASSWORD:
+            return True
+        token = self.headers.get("X-Admin-Token", "")
+        return verify_token(token)
+
+    def _require_admin(self) -> bool:
+        if not self._is_authorized():
+            self._send_json({"error": "Admin login required to make changes"}, 401)
+            return False
+        return True
 
     def _send_json(self, data, status: int = 200) -> None:
         body = json.dumps(data).encode("utf-8")
@@ -360,6 +442,15 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
+        if path == "/api/auth/status":
+            self._send_json(
+                {
+                    "protected": bool(ADMIN_PASSWORD),
+                    "is_admin": self._is_authorized(),
+                }
+            )
+            return
+
         if path == "/api/applications":
             with get_conn() as conn:
                 self._send_json(fetch_all_applications(conn))
@@ -367,7 +458,7 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
 
         if path == "/api/settings":
             with get_conn() as conn:
-                rows = conn.execute("SELECT key, value FROM settings").fetchall()
+                rows = query_all(conn, "SELECT key, value FROM settings")
                 self._send_json({r["key"]: r["value"] for r in rows})
             return
 
@@ -413,6 +504,17 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Invalid JSON"}, 400)
             return
 
+        if path == "/api/auth/login":
+            pw = str(payload.get("password", ""))
+            if not ADMIN_PASSWORD or hmac.compare_digest(pw, ADMIN_PASSWORD):
+                self._send_json({"token": make_token() if ADMIN_PASSWORD else ""})
+            else:
+                self._send_json({"error": "Incorrect password"}, 401)
+            return
+
+        if not self._require_admin():
+            return
+
         if path == "/api/applications":
             company = str(payload.get("company", "")).strip()
             role = str(payload.get("role", "")).strip()
@@ -434,15 +536,17 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
             vals = list(data.values()) + [ts, ts]
             placeholders = ",".join(["?"] * len(cols))
             with get_conn() as conn:
-                cur = conn.execute(
+                app_id = exec_insert(
+                    conn,
                     f"INSERT INTO applications ({','.join(cols)}) VALUES ({placeholders})",
                     vals,
                 )
-                app_id = cur.lastrowid
-                conn.execute(
+                exec_sql(
+                    conn,
                     "INSERT INTO activity_logs (application_id, message, created_at) VALUES (?, ?, ?)",
                     (app_id, f"Application added with status '{data['status']}'", ts),
                 )
+                conn.commit()
                 created = fetch_single_application(conn, app_id)
             self._send_json(created, 201)
             return
@@ -459,7 +563,8 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
                 return
             ts = now_iso()
             with get_conn() as conn:
-                conn.execute(
+                exec_sql(
+                    conn,
                     """INSERT INTO interview_rounds
                        (application_id, round_type, round_date, interviewer, notes)
                        VALUES (?, ?, ?, ?, ?)""",
@@ -471,13 +576,15 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
                         payload.get("notes", ""),
                     ),
                 )
-                conn.execute(
+                exec_sql(
+                    conn,
                     "INSERT INTO activity_logs (application_id, message, created_at) VALUES (?, ?, ?)",
                     (app_id, f"Added interview round: {round_type}", ts),
                 )
-                conn.execute(
-                    "UPDATE applications SET updated_at = ? WHERE id = ?", (ts, app_id)
+                exec_sql(
+                    conn, "UPDATE applications SET updated_at = ? WHERE id = ?", (ts, app_id)
                 )
+                conn.commit()
                 updated = fetch_single_application(conn, app_id)
             self._send_json(updated, 201)
             return
@@ -494,13 +601,15 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
                 return
             ts = now_iso()
             with get_conn() as conn:
-                conn.execute(
+                exec_sql(
+                    conn,
                     "INSERT INTO activity_logs (application_id, message, created_at) VALUES (?, ?, ?)",
                     (app_id, msg, ts),
                 )
-                conn.execute(
-                    "UPDATE applications SET updated_at = ? WHERE id = ?", (ts, app_id)
+                exec_sql(
+                    conn, "UPDATE applications SET updated_at = ? WHERE id = ?", (ts, app_id)
                 )
+                conn.commit()
                 updated = fetch_single_application(conn, app_id)
             self._send_json(updated, 201)
             return
@@ -530,13 +639,14 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
                         item.get("updated_at") or ts,
                     ]
                     placeholders = ",".join(["?"] * len(cols))
-                    cur = conn.execute(
+                    app_id = exec_insert(
+                        conn,
                         f"INSERT INTO applications ({','.join(cols)}) VALUES ({placeholders})",
                         vals,
                     )
-                    app_id = cur.lastrowid
                     for r in item.get("rounds", []):
-                        conn.execute(
+                        exec_sql(
+                            conn,
                             """INSERT INTO interview_rounds
                                (application_id, round_type, round_date, interviewer, notes)
                                VALUES (?, ?, ?, ?, ?)""",
@@ -548,17 +658,22 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
                                 r.get("notes", ""),
                             ),
                         )
-                    conn.execute(
+                    exec_sql(
+                        conn,
                         "INSERT INTO activity_logs (application_id, message, created_at) VALUES (?, ?, ?)",
                         (app_id, "Imported from JSON backup", ts),
                     )
                     imported += 1
+                conn.commit()
             self._send_json({"imported": imported})
             return
 
         self._send_json({"error": "Not Found"}, 404)
 
     def do_PUT(self) -> None:
+        if not self._require_admin():
+            return
+
         parsed = urlparse(self.path)
         path = parsed.path
 
@@ -571,11 +686,13 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             with get_conn() as conn:
                 for k, v in payload.items():
-                    conn.execute(
-                        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                    exec_sql(
+                        conn,
+                        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                         (str(k), str(v)),
                     )
-                rows = conn.execute("SELECT key, value FROM settings").fetchall()
+                conn.commit()
+                rows = query_all(conn, "SELECT key, value FROM settings")
                 self._send_json({r["key"]: r["value"] for r in rows})
             return
 
@@ -587,9 +704,9 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
                 return
 
             with get_conn() as conn:
-                existing = conn.execute(
-                    "SELECT * FROM applications WHERE id = ?", (app_id,)
-                ).fetchone()
+                existing = query_one(
+                    conn, "SELECT * FROM applications WHERE id = ?", (app_id,)
+                )
                 if not existing:
                     self._send_json({"error": "Not Found"}, 404)
                     return
@@ -612,13 +729,15 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
                 ts = now_iso()
                 updates["updated_at"] = ts
                 set_clause = ", ".join([f"{k} = ?" for k in updates.keys()])
-                conn.execute(
+                exec_sql(
+                    conn,
                     f"UPDATE applications SET {set_clause} WHERE id = ?",
                     list(updates.values()) + [app_id],
                 )
 
                 if "status" in updates and updates["status"] != existing["status"]:
-                    conn.execute(
+                    exec_sql(
+                        conn,
                         "INSERT INTO activity_logs (application_id, message, created_at) VALUES (?, ?, ?)",
                         (
                             app_id,
@@ -626,6 +745,7 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
                             ts,
                         ),
                     )
+                conn.commit()
                 updated = fetch_single_application(conn, app_id)
             self._send_json(updated)
             return
@@ -633,6 +753,9 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
         self._send_json({"error": "Not Found"}, 404)
 
     def do_DELETE(self) -> None:
+        if not self._require_admin():
+            return
+
         parsed = urlparse(self.path)
         path = parsed.path
 
@@ -643,7 +766,8 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Invalid application ID"}, 400)
                 return
             with get_conn() as conn:
-                conn.execute("DELETE FROM applications WHERE id = ?", (app_id,))
+                exec_sql(conn, "DELETE FROM applications WHERE id = ?", (app_id,))
+                conn.commit()
             self._send_json({"deleted": app_id})
             return
 
@@ -654,7 +778,8 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Invalid round ID"}, 400)
                 return
             with get_conn() as conn:
-                conn.execute("DELETE FROM interview_rounds WHERE id = ?", (round_id,))
+                exec_sql(conn, "DELETE FROM interview_rounds WHERE id = ?", (round_id,))
+                conn.commit()
             self._send_json({"deleted": round_id})
             return
 
@@ -663,9 +788,9 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
 
 def run() -> None:
     init_db()
+    backend = "PostgreSQL (DATABASE_URL)" if USE_PG else f"SQLite ({DB_PATH})"
     server = ThreadingHTTPServer((HOST, PORT), JobTrackerHandler)
-    print(f"Job Tracker running at http://{HOST}:{PORT}")
-    print(f"SQLite database: {DB_PATH}")
+    print(f"Job Tracker running at http://{HOST}:{PORT} | DB: {backend}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

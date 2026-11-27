@@ -20,6 +20,8 @@ let applications = [];
 let settings = { weekly_goal: "10" };
 let currentView = "table";
 let editingAppId = null;
+let authState = { protected: false, is_admin: true };
+let adminToken = localStorage.getItem("jt_admin_token") || "";
 
 const $ = (id) => document.getElementById(id);
 
@@ -52,9 +54,11 @@ function startOfWeekIso() {
 }
 
 async function api(url, options = {}) {
+  const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+  if (adminToken) headers["X-Admin-Token"] = adminToken;
   const res = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
     ...options,
+    headers,
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: "Request failed" }));
@@ -63,13 +67,47 @@ async function api(url, options = {}) {
   return res.json();
 }
 
+function canEdit() {
+  return !authState.protected || authState.is_admin;
+}
+
+function renderAuthUI() {
+  const badge = $("auth-badge");
+  const btn = $("btn-auth");
+  const editable = canEdit();
+
+  if (!authState.protected) {
+    badge.classList.add("hidden");
+    btn.classList.add("hidden");
+  } else {
+    badge.classList.remove("hidden");
+    btn.classList.remove("hidden");
+    if (authState.is_admin) {
+      badge.textContent = "Admin Mode";
+      badge.className = "badge badge-admin";
+      btn.textContent = "Lock";
+    } else {
+      badge.textContent = "Read-Only View";
+      badge.className = "badge badge-readonly";
+      btn.textContent = "Admin Login";
+    }
+  }
+
+  $("btn-new-app").classList.toggle("hidden", !editable);
+  $("label-import-json").classList.toggle("hidden", !editable);
+  $("btn-edit-goal").classList.toggle("hidden", !editable);
+}
+
 async function loadData() {
-  const [apps, sett] = await Promise.all([
+  const [auth, apps, sett] = await Promise.all([
+    api("/api/auth/status"),
     api("/api/applications"),
     api("/api/settings"),
   ]);
+  authState = auth;
   applications = apps;
   settings = sett;
+  renderAuthUI();
   renderAll();
 }
 
@@ -185,9 +223,11 @@ function renderTable(list) {
             </div>
           </td>
           <td>
-            <select class="status-select" data-id="${app.id}" onchange="quickStatusChange(${app.id}, this.value)">
-              ${statusOptions}
-            </select>
+            ${
+              canEdit()
+                ? `<select class="status-select" data-id="${app.id}" onchange="quickStatusChange(${app.id}, this.value)">${statusOptions}</select>`
+                : `<span class="badge">${escapeHtml(app.status)}</span>`
+            }
           </td>
           <td><span class="badge prio-${escapeHtml(app.priority)}">${escapeHtml(app.priority)}</span></td>
           <td>${escapeHtml(app.work_mode || "-")}</td>
@@ -219,7 +259,7 @@ function renderKanban(list) {
     const cardsHtml = cards
       .map(
         (app) => `
-        <div class="kanban-card" draggable="true" data-id="${app.id}" onclick="openEditModal(${app.id})">
+        <div class="kanban-card" draggable="${canEdit() ? "true" : "false"}" data-id="${app.id}" onclick="openEditModal(${app.id})">
           <div class="kanban-card-title">${escapeHtml(app.company)}</div>
           <div class="kanban-card-sub">${escapeHtml(app.role)}</div>
           <div class="kanban-card-meta">
@@ -436,9 +476,17 @@ function checkDuplicate() {
 }
 
 function openNewModal() {
+  if (!canEdit()) return;
   editingAppId = null;
   $("modal-title").textContent = "New Application";
   $("app-form").reset();
+  $("app-form")
+    .querySelectorAll("input, select, textarea")
+    .forEach((el) => {
+      el.disabled = false;
+    });
+  $("app-form").querySelector('button[type="submit"]').classList.remove("hidden");
+  $("app-form").querySelectorAll(".inline-add").forEach((el) => el.classList.remove("hidden"));
   $("field-id").value = "";
   $("field-status").value = "Applied";
   $("field-priority").value = "Medium";
@@ -483,8 +531,16 @@ window.openEditModal = function (id) {
   $("field-notes").value = app.notes || "";
 
   renderModalExtras(app);
+  const editable = canEdit();
+  $("app-form")
+    .querySelectorAll("input, select, textarea")
+    .forEach((el) => {
+      el.disabled = !editable;
+    });
+  $("app-form").querySelector('button[type="submit"]').classList.toggle("hidden", !editable);
+  $("app-form").querySelectorAll(".inline-add").forEach((el) => el.classList.toggle("hidden", !editable));
   $("edit-extras").classList.remove("hidden");
-  $("btn-delete-app").classList.remove("hidden");
+  $("btn-delete-app").classList.toggle("hidden", !editable);
   $("duplicate-warning").classList.add("hidden");
   $("app-modal").classList.remove("hidden");
 };
@@ -500,7 +556,7 @@ function renderModalExtras(app) {
           ${r.interviewer ? ` · w/ ${escapeHtml(r.interviewer)}` : ""}
           ${r.notes ? `<div class="muted">${escapeHtml(r.notes)}</div>` : ""}
         </div>
-        <button type="button" class="btn btn-danger" onclick="deleteRound(${r.id})">Remove</button>
+        ${canEdit() ? `<button type="button" class="btn btn-danger" onclick="deleteRound(${r.id})">Remove</button>` : ""}
       </div>
     `
     )
@@ -542,6 +598,30 @@ function setupEvents() {
   ["search-input", "filter-status", "filter-mode", "filter-priority", "sort-by"].forEach((id) =>
     $(id).addEventListener("input", renderAll)
   );
+
+  $("btn-auth").addEventListener("click", async () => {
+    if (authState.is_admin) {
+      adminToken = "";
+      localStorage.removeItem("jt_admin_token");
+      await loadData();
+      showToast("Switched to Read-Only mode");
+      return;
+    }
+    const password = prompt("Enter Admin Password to unlock editing:");
+    if (!password) return;
+    try {
+      const res = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ password }),
+      });
+      adminToken = res.token || "";
+      localStorage.setItem("jt_admin_token", adminToken);
+      await loadData();
+      showToast("Admin mode unlocked");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 
   $("btn-new-app").addEventListener("click", openNewModal);
   $("btn-close-modal").addEventListener("click", closeModal);

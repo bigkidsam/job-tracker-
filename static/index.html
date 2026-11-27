@@ -19,9 +19,11 @@
       </div>
 
       <div class="topbar-actions">
+        <span id="auth-badge" class="badge hidden"></span>
+        <button id="btn-auth" class="btn btn-ghost hidden">Admin Login</button>
         <button id="btn-export-csv" class="btn btn-ghost" title="Export CSV">Export CSV</button>
         <button id="btn-export-json" class="btn btn-ghost" title="Backup JSON">Backup JSON</button>
-        <label class="btn btn-ghost" title="Restore JSON">
+        <label id="label-import-json" class="btn btn-ghost" title="Restore JSON">
           Import JSON
           <input type="file" id="input-import-json" accept=".json" hidden />
         </label>
