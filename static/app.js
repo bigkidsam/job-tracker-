@@ -72,31 +72,6 @@ function canEdit() {
 }
 
 function renderAuthUI() {
-  const badge = $("auth-badge");
-  const btn = $("btn-auth");
-  const editable = canEdit();
-
-  if (!authState.protected) {
-    badge.classList.add("hidden");
-    btn.classList.add("hidden");
-  } else {
-    badge.classList.remove("hidden");
-    btn.classList.remove("hidden");
-    if (authState.is_admin) {
-      badge.textContent = "Admin Mode";
-      badge.className = "badge badge-admin";
-      btn.textContent = "Lock";
-    } else {
-      badge.textContent = "Read-Only View";
-      badge.className = "badge badge-readonly";
-      btn.textContent = "Admin Login";
-    }
-  }
-
-  $("btn-new-app").classList.toggle("hidden", !editable);
-  $("label-import-json").classList.toggle("hidden", !editable);
-  $("btn-edit-goal").classList.toggle("hidden", !editable);
-
   const sub = document.querySelector(".subtitle");
   if (sub && authState.db_backend) {
     sub.textContent = `Personal Pipeline & Career CRM · DB: ${authState.db_backend}`;
@@ -603,30 +578,6 @@ function setupEvents() {
   ["search-input", "filter-status", "filter-mode", "filter-priority", "sort-by"].forEach((id) =>
     $(id).addEventListener("input", renderAll)
   );
-
-  $("btn-auth").addEventListener("click", async () => {
-    if (authState.is_admin) {
-      adminToken = "";
-      localStorage.removeItem("jt_admin_token");
-      await loadData();
-      showToast("Switched to Read-Only mode");
-      return;
-    }
-    const password = prompt("Enter Admin Password to unlock editing:");
-    if (!password) return;
-    try {
-      const res = await api("/api/auth/login", {
-        method: "POST",
-        body: JSON.stringify({ password }),
-      });
-      adminToken = res.token || "";
-      localStorage.setItem("jt_admin_token", adminToken);
-      await loadData();
-      showToast("Admin mode unlocked");
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
 
   $("btn-new-app").addEventListener("click", openNewModal);
   $("btn-close-modal").addEventListener("click", closeModal);

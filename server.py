@@ -18,7 +18,6 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 DB_PATH = Path(os.environ.get("DB_PATH", str(BASE_DIR / "job_tracker.db")))
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "").strip()
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8000"))
 
@@ -166,22 +165,6 @@ def init_db() -> None:
 
 def now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M")
-
-
-def make_token() -> str:
-    ts = str(int(time.time()))
-    sig = hmac.new(ADMIN_PASSWORD.encode(), ts.encode(), hashlib.sha256).hexdigest()
-    return f"{ts}.{sig}"
-
-
-def verify_token(token: str) -> bool:
-    if not ADMIN_PASSWORD:
-        return True
-    if not token or "." not in token:
-        return False
-    ts, sig = token.split(".", 1)
-    expected = hmac.new(ADMIN_PASSWORD.encode(), ts.encode(), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(sig, expected)
 
 
 def seed_sample_data(conn) -> None:
@@ -399,15 +382,9 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
         pass
 
     def _is_authorized(self) -> bool:
-        if not ADMIN_PASSWORD:
-            return True
-        token = self.headers.get("X-Admin-Token", "")
-        return verify_token(token)
+        return True
 
     def _require_admin(self) -> bool:
-        if not self._is_authorized():
-            self._send_json({"error": "Admin login required to make changes"}, 401)
-            return False
         return True
 
     def _send_json(self, data, status: int = 200) -> None:
@@ -445,8 +422,8 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
         if path == "/api/auth/status":
             self._send_json(
                 {
-                    "protected": bool(ADMIN_PASSWORD),
-                    "is_admin": self._is_authorized(),
+                    "protected": False,
+                    "is_admin": True,
                     "db_backend": "PostgreSQL" if USE_PG else "SQLite",
                 }
             )
@@ -506,11 +483,7 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/login":
-            pw = str(payload.get("password", ""))
-            if not ADMIN_PASSWORD or hmac.compare_digest(pw, ADMIN_PASSWORD):
-                self._send_json({"token": make_token() if ADMIN_PASSWORD else ""})
-            else:
-                self._send_json({"error": "Incorrect password"}, 401)
+            self._send_json({"token": ""})
             return
 
         if not self._require_admin():
