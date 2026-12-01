@@ -447,6 +447,7 @@ class JobTrackerHandler(BaseHTTPRequestHandler):
                 {
                     "protected": bool(ADMIN_PASSWORD),
                     "is_admin": self._is_authorized(),
+                    "db_backend": "PostgreSQL" if USE_PG else "SQLite",
                 }
             )
             return
@@ -790,7 +791,7 @@ def run() -> None:
     init_db()
     backend = "PostgreSQL (DATABASE_URL)" if USE_PG else f"SQLite ({DB_PATH})"
     server = ThreadingHTTPServer((HOST, PORT), JobTrackerHandler)
-    print(f"Job Tracker running at http://{HOST}:{PORT} | DB: {backend}")
+    print(f"Job Tracker running at http://{HOST}:{PORT} | DB: {backend}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

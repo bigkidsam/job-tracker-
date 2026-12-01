@@ -96,6 +96,11 @@ function renderAuthUI() {
   $("btn-new-app").classList.toggle("hidden", !editable);
   $("label-import-json").classList.toggle("hidden", !editable);
   $("btn-edit-goal").classList.toggle("hidden", !editable);
+
+  const sub = document.querySelector(".subtitle");
+  if (sub && authState.db_backend) {
+    sub.textContent = `Personal Pipeline & Career CRM · DB: ${authState.db_backend}`;
+  }
 }
 
 async function loadData() {
